@@ -1637,9 +1637,34 @@
             return h.join('\n')
           }
 
+          // Screenshots are stored as /shots/ URLs; inline them as data: URIs only
+          // while the report is built, so the downloaded HTML stays self-contained.
+          function inline_report_shots(){
+            var swaps = []
+            Object.keys(node_meta).forEach(function(id){
+              var m = node_meta[id]
+              if(m && typeof m.screenshot === 'string' && m.screenshot.indexOf('/shots/') === 0){ swaps.push({ m: m, url: m.screenshot }) }
+            })
+            return Promise.all(swaps.map(function(s){
+              return fetch(s.url).then(function(r){ if(!r.ok){ throw new Error(r.status) } return r.blob() })
+                .then(function(blob){ return new Promise(function(res, rej){
+                  var fr = new FileReader(); fr.onload = function(){ res(fr.result) }; fr.onerror = rej; fr.readAsDataURL(blob)
+                }) })
+                .then(function(data){ s.data = data }, function(){ s.data = null })
+            })).then(function(){ return swaps })
+          }
+
           function do_report(){
             var stamp = new Date().toISOString().slice(0, 10)
-            download_file('scopecreep_report_' + stamp + '.html', report_html(), 'text/html')
+            inline_report_shots().then(function(swaps){
+              // Swap the data URIs in just for report_html(), then restore the URLs so
+              // node_meta (and therefore saves/undo history) never carries the bytes.
+              swaps.forEach(function(s){ if(s.data){ s.m.screenshot = s.data } else { delete s.m.screenshot } })
+              var html
+              try { html = report_html() }
+              finally { swaps.forEach(function(s){ s.m.screenshot = s.url }) }
+              download_file('scopecreep_report_' + stamp + '.html', html, 'text/html')
+            })
           }
 
           $("#report_button").click(function(){ do_report(); $("#report_button").trigger("blur") })
@@ -2107,6 +2132,32 @@
             bind_node_click();
             if(typeof refresh_list === 'function'){ try { refresh_list(true) } catch(e){} }
             restoring = false;
+            migrate_inline_shots();
+          }
+
+          // Older builds stored HTTP-probe screenshots inline as data: URIs, which
+          // bloats every save past Socket.IO/localStorage limits. Hand each one to
+          // the server, swap in the returned /shots/ URL, then re-save once.
+          var INLINE_JPEG = /^data:image\/jpe?g;base64,[A-Za-z0-9+\/=]+$/;
+          function migrate_inline_shots(){
+            var ids = Object.keys(node_meta).filter(function(id){
+              var s = node_meta[id] && node_meta[id].screenshot;
+              return typeof s === 'string' && s.indexOf('data:') === 0;
+            });
+            var pending = ids.length;
+            ids.forEach(function(id){
+              var shot = node_meta[id].screenshot;
+              socket.emit('store_screenshot', { data: shot }, function(url){
+                var m = node_meta[id];
+                if(m && m.screenshot === shot){
+                  if(url){ m.screenshot = url }
+                  // Not valid base64 JPEG (e.g. the old "255,216,..." Uint8Array bug):
+                  // it can never render, so drop it rather than keep carrying it.
+                  else if(!INLINE_JPEG.test(shot)){ delete m.screenshot }
+                }
+                if(--pending === 0){ schedule_save() }
+              });
+            });
           }
 
           function set_active_session(id){

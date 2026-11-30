@@ -1,12 +1,17 @@
 fs = require('fs');
 glob = require("glob").glob
 dateFormat = require('dateformat');
-var app = require('express')();
+var express = require('express');
+var app = express();
 var http = require('http').Server(app);
 http_resolver = require('http')
 https_resolver = require('https')
 process.env["NODE_TLS_REJECT_UNAUTHORIZED"] = 0;
-var io = require('socket.io')(http);
+// The browser mirrors its whole session to the server on every change. Socket.IO's
+// default 1 MB inbound cap silently drops the connection once a session outgrows it
+// (and any results emitted while disconnected are lost), so give big graphs room.
+var io = require('socket.io')(http, { maxHttpBufferSize: 32 * 1024 * 1024 });
+var crypto = require('crypto');
 var dns = require('dns');
 var tls = require('tls');
 var axfr = require('dns-axfr');
@@ -31,6 +36,29 @@ try {
   fs.mkdirSync(SESSIONS_DIR, { recursive: true });
 } catch (err) {
   console.log('could not create sessions directory: ' + err);
+}
+
+// HTTP-probe screenshots live on disk, not inside the session: node meta only
+// carries a '/shots/<sha1>.jpg' URL. Keeping tens of KB of base64 per host out of
+// the session keeps saves, localStorage and undo history small at 1000+ hosts.
+// Files are content-addressed, so re-probing an unchanged page reuses the file.
+var SHOTS_DIR = path.join(SESSIONS_DIR, 'shots');
+try {
+  fs.mkdirSync(SHOTS_DIR, { recursive: true });
+} catch (err) {
+  console.log('could not create screenshots directory: ' + err);
+}
+app.use('/shots', express.static(SHOTS_DIR, { maxAge: '365d', immutable: true, index: false }));
+
+// Write a JPEG (Buffer) to SHOTS_DIR and resolve to its public URL, or null if the
+// bytes are not a JPEG.
+async function store_screenshot(buf){
+  if(!buf || buf.length < 4 || buf[0] !== 0xFF || buf[1] !== 0xD8){ return null; }
+  var name = crypto.createHash('sha1').update(buf).digest('hex') + '.jpg';
+  var file = path.join(SHOTS_DIR, name);
+  try { await fs.promises.access(file); }
+  catch(e){ await fs.promises.writeFile(file, buf); }
+  return '/shots/' + name;
 }
 
 // Session ids come from the browser and are used to build file paths, so
@@ -1249,6 +1277,17 @@ io.on('connection', function(socket){
     });
   });
 
+  // Migrate a legacy inline screenshot (data: URI kept in node meta by older
+  // builds) to a file under /shots; ack(url) on success, ack(null) otherwise.
+  socket.on('store_screenshot', function(query, ack){
+    if(typeof ack !== 'function'){ return }
+    var m = /^data:image\/jpe?g;base64,([A-Za-z0-9+\/=]+)$/.exec((query && query.data) || '');
+    if(!m){ return ack(null) }
+    store_screenshot(Buffer.from(m[1], 'base64'))
+      .then(function(url){ ack(url) })
+      .catch(function(err){ console.log('store_screenshot failed: ' + err); ack(null) });
+  });
+
   // List every backed-up session (lightweight summaries) so the browser can
   // surface server-only sessions in the queue after localStorage is wiped.
   socket.on('list_sessions', function(){
@@ -1308,8 +1347,10 @@ io.on('connection', function(socket){
   // HTTP probe + screenshot: visit the selected hosts with a headless browser and
   // report status/title/tech/server + a thumbnail so a wall of subdomains can be
   // triaged as a real attack surface. Runs one browser for the whole batch.
+  // Results go back only to the requesting tab (not io.emit): a broadcast would drop
+  // this probe's nodes into whatever session every other open tab has active.
   socket.on('http_probe', function(query_object){
-    httpProbe(query_object, io);
+    httpProbe(query_object, socket);
   });
 
   // Wayback URLs: pull archived endpoints for a domain from the archive.org CDX
@@ -1759,7 +1800,7 @@ async function sniffTech(page){
 
 // Visit one host (https first, then http), collect status/title/tech/server + a
 // small screenshot thumbnail, and emit a 'web' node under the probed host node.
-async function probeOne(browser, target, io){
+async function probeOne(browser, target, client){
   var schemes = /^https?:\/\//i.test(target) ? [target] : ['https://' + target, 'http://' + target];
   var page;
   try { page = await browser.newPage(); } catch(e){ return; }
@@ -1784,11 +1825,10 @@ async function probeOne(browser, target, io){
     var tech = await sniffTech(page);
     var shot = '';
     try {
-      // Puppeteer >=22 returns a Uint8Array, whose toString() ignores 'base64'
-      // and yields "255,216,..." -- ask Puppeteer for base64 directly instead.
-      var b64 = await page.screenshot({ type: 'jpeg', quality: 45, encoding: 'base64' });
-      shot = 'data:image/jpeg;base64,' + b64;
-    } catch(e){}
+      // Puppeteer >=22 returns a Uint8Array (not a Buffer); wrap it before hashing/writing.
+      var raw = await page.screenshot({ type: 'jpeg', quality: 45 });
+      shot = (await store_screenshot(Buffer.from(raw))) || '';
+    } catch(e){ console.log('http_probe screenshot failed on ' + target + ': ' + e.message); }
     var meta = { url: finalUrl, status: String(status) };
     if(headers['server']){ meta.server = String(headers['server']).slice(0, 120); }
     if(headers['x-powered-by']){ meta['x-powered-by'] = String(headers['x-powered-by']).slice(0, 120); }
@@ -1797,8 +1837,8 @@ async function probeOne(browser, target, io){
     if(title){ meta.title = String(title).slice(0, 200); }
     if(shot){ meta.screenshot = shot; }
     var label = status + (title ? ' · ' + String(title).slice(0, 60) : '');
-    io.emit('add_node', { id: finalUrl, parent: target, node_type: 'web', label: label, meta: meta });
-    if(ipStr){ io.emit('add_node', { id: ipStr, parent: finalUrl, node_type: 'server' }); }
+    client.emit('add_node', { id: finalUrl, parent: target, node_type: 'web', label: label, meta: meta });
+    if(ipStr){ client.emit('add_node', { id: ipStr, parent: finalUrl, node_type: 'server' }); }
   } catch(e){
     console.log('http_probe error on ' + target + ': ' + e.message);
   } finally {
@@ -1810,11 +1850,11 @@ async function probeOne(browser, target, io){
 }
 
 // Probe a batch of hosts with a single headless browser instance.
-async function httpProbe(query_object, io){
+async function httpProbe(query_object, client){
   var targets = (query_object && query_object.targets) || [];
   var MAX_TARGETS = 150;
   if(targets.length > MAX_TARGETS){
-    io.emit('server_message', 'HTTP probe capped at ' + MAX_TARGETS + ' hosts (selected ' + targets.length + ')');
+    client.emit('server_message', 'HTTP probe capped at ' + MAX_TARGETS + ' hosts (selected ' + targets.length + ')');
     targets = targets.slice(0, MAX_TARGETS);
   }
   if(!targets.length){ return; }
@@ -1828,14 +1868,20 @@ async function httpProbe(query_object, io){
       defaultViewport: { width: 1024, height: 640 },
       args: puppet_options
     });
-  } catch(e){ io.emit('server_message', 'HTTP probe: could not launch browser: ' + e.message); return; }
+  } catch(e){ client.emit('server_message', 'HTTP probe: could not launch browser: ' + e.message); return; }
   for(var i = 0; i < targets.length; i++){
+    // Results only reach the requesting tab, so once it is gone there is no one to
+    // deliver to -- stop instead of driving Chrome through the rest of the batch.
+    if(!client.connected){
+      console.log('http_probe: requesting tab disconnected, stopping after ' + i + ' of ' + targets.length + ' hosts');
+      break;
+    }
     var target = String(targets[i]).trim();
     if(!target){ continue; }
-    await probeOne(browser, target, io);
+    await probeOne(browser, target, client);
   }
   try { await browser.close(); } catch(e){}
-  io.emit('server_message', 'HTTP probe complete (' + targets.length + ' hosts)');
+  client.emit('server_message', 'HTTP probe complete (' + targets.length + ' hosts)');
 }
 
 // Simple GET that returns the (size-capped) response body. cb(err, status, body, headers).
