@@ -56,7 +56,7 @@ Usage/Modules
 - Select multiple nodes by clicking their rows in the stats/list view or with node search.
 - Node search/find (f) supports JavaScript regular expressions (e.g. `domain.com` matches the domain and its subdomains; `^domain.com` matches only the domain). [regex reference](https://eloquentjavascript.net/09_regexp.html)
 - Add API keys/cookies for the services you use — [Shodan](https://www.shodan.io/), [Whoxy](https://www.whoxy.com/reverse-whois/), [LinkedIn li_at](https://www.linkedin.com/), [Hunter.io](https://hunter.io/users/sign_up), and [Flare](https://flare.io/). Each is saved in a cookie when you click out of its input and persists between reloads.
-- For automated dorking, add a [Google Programmable Search](https://developers.google.com/custom-search/v1/overview) key and its engine id (`cx`) and a [GitHub token](https://github.com/settings/tokens) (code search requires auth). An optional [NVD API key](https://nvd.nist.gov/developers/request-an-api-key) speeds up CVE Lookup. All are optional — the Dork Generator and keyless CVE Lookup work without them.
+- For automated dorking, add a [Google Programmable Search](https://developers.google.com/custom-search/v1/overview) key and its engine id (`cx`) and a [GitHub token](https://github.com/settings/tokens) (code search requires auth). An optional [NVD API key](https://nvd.nist.gov/developers/request-an-api-key) speeds up CVE Lookup. An optional free [AlienVault OTX key](https://otx.alienvault.com/) adds passive-DNS subdomains and their IPs to Subdomain Lookup. All are optional — the Dork Generator and keyless CVE Lookup work without them.
 - The Flare tenant id is optional: leave it blank for your account's default tenant, or set it to scope lookups. Use the "Status" button to validate your key/tenant.
 - Toolbar toggles: **List View** (tabular vs. graph), **theme** (🌙/☀️), and **node labels** (off/all/selected). Preferences persist in cookies.
 - The li_at cookie is LinkedIn's session cookie, required for the LinkedIn scraper. The [EditThisCookie](http://www.editthiscookie.com/) Chrome extension can grab it.
@@ -181,7 +181,7 @@ DNS lookup on the selected nodes. For a CIDR range, runs an ICMP ping sweep (equ
 Like (i), against all subdomain and CIDR nodes. CIDR ranges are ping-swept only when safety mode is off.
 
 ### Subdomain Lookup (limit 100 queries/day)(s):
-Subdomain search via AlienVault's and hackertarget.com's free APIs. Limited to 100 queries per day.
+Passive subdomain search that queries hackertarget.com, crt.sh, CertSpotter, RapidDNS and (optionally) AlienVault OTX in parallel, dedupes the results, and posts a per-source count when done. HackerTarget's free tier is limited to 100 queries/day and returns at most 50 hosts, so the other sources fill in the rest. AlienVault OTX no longer allows anonymous passive-DNS queries: paste a free OTX key into the **OTX key** field in settings (or start the server with `OTX_API_KEY=<your key>`) to include it.
 
 ### CRT.SH Subdomain Lookup(S):
 Subdomain search via crt.sh. Can surface internal domain names when an org reuses a certificate across internal and external hosts.

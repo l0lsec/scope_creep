@@ -460,6 +460,9 @@
             if($.cookie('github_token_cookie') !== ""){
               $("#github_token").val($.cookie('github_token_cookie'))
             }
+            if($.cookie('otx_api_key_cookie') !== ""){
+              $("#otx_api_key").val($.cookie('otx_api_key_cookie'))
+            }
             if($.cookie('nvd_api_key_cookie') !== ""){
               $("#nvd_api_key").val($.cookie('nvd_api_key_cookie'))
             }
@@ -549,6 +552,10 @@
 
           $("#github_token").focusout(function(){
             document.cookie = "github_token_cookie=" + $("#github_token").val()
+          })
+
+          $("#otx_api_key").focusout(function(){
+            document.cookie = "otx_api_key_cookie=" + $("#otx_api_key").val()
           })
 
           $("#nvd_api_key").focusout(function(){
@@ -1167,7 +1174,7 @@
 
           $("#subdomain_lookup").click(function(){
             selected = $(".selected")[0].id
-            socket.emit('subdomain_lookup', selected)
+            socket.emit('subdomain_lookup', {node_id: selected, otx_api_key: $("#otx_api_key").val()})
             $("#subdomain_lookup").trigger("blur")
           })
 
@@ -1649,6 +1656,10 @@
           $("#whoxy_api_check").click(function(){
             whoxy_api_key = $("#whoxy_api_key").val()
             socket.emit('whoxy_api_check', whoxy_api_key)
+          })
+
+          $("#otx_api_check").click(function(){
+            socket.emit('otx_api_check', $("#otx_api_key").val())
           })
 
           $("#flare_api_check").click(function(){
@@ -2834,6 +2845,8 @@
   <span>Google CSE:</span><input id="google_cse_key" type="password" value="Google API key here" /><input id="google_cse_cx" type="text" placeholder="cx / engine id" style="width:120px;" />
   <br>
   <span>GitHub token:</span><input id="github_token" type="password" value="GitHub token here" />
+  <br>
+  <span>OTX key:</span><input id="otx_api_key" type="password" placeholder="(optional) AlienVault OTX key — more subdomains + IPs" /><button id="otx_api_check">Status</button>
   <br>
   <span>NVD key:</span><input id="nvd_api_key" type="password" placeholder="(optional) NVD API key — faster CVE lookups" />
   </div>

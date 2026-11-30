@@ -615,76 +615,23 @@ io.on('connection', function(socket){
     }
   });
 
+  // Passive subdomain enumeration: fan out to every free source at once, dedupe,
+  // and report per-source counts. No single free source is complete (HackerTarget's
+  // free tier stops at 50 rows), so the union is what makes this useful.
   socket.on('subdomain_lookup', function(query){
-    https_resolver.get('https://api.hackertarget.com/hostsearch/?q=' + query,  (resp) => {
-      let data = '';
+    subdomainLookup(query, SUBDOMAIN_SOURCES, io);
+  });
 
-      resp.on('data', (chunk) => {
-        data += chunk;
-      });
-
-      resp.on('end', () => {
-        if(resp.statusCode != 200){
-          console.log("hackertarget hostsearch returned status " + resp.statusCode + " for " + query)
-          return
-        }
-        lower_query = query.toLowerCase()
-        lines = data.split('\n')
-        for(line in lines){
-          subdomain = lines[line].split(',')
-          subdomain_name = (subdomain[0] || '').trim().toLowerCase()
-          subdomain_ip = (subdomain[1] || '').trim()
-          // Only accept real hosts belonging to the queried domain (drops HTML/error bodies)
-          if(subdomain_name != lower_query && !subdomain_name.endsWith('.' + lower_query)){ continue }
-          node_type = subdomain_name.split('.').length == 2 ? "network" : "subdomain"
-          io.emit('add_node', {id: subdomain_name, parent: query, node_type: node_type})
-          if(/^(\d{1,3}\.){3}\d{1,3}$/.test(subdomain_ip)){
-            io.emit('add_node', {id: subdomain_ip, parent: subdomain_name, node_type: "server"})
-          }
-        }
-      });
-
-    }).on("error", (err) => {
-       console.log("Error: " + err.message);
-    });
-
-    https_resolver.get('https://otx.alienvault.com/api/v1/indicators/domain/' + query + '/passive_dns',
-      { headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_14_2) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/71.0.3578.98 Safari/537.36' } },
-      (resp) => {
-      let data = '';
-
-      resp.on('data', (chunk) => {
-        data += chunk;
-      });
-
-      resp.on('end', () => {
-        if(resp.statusCode != 200){
-          console.log("AlienVault OTX returned status " + resp.statusCode + " for " + query)
-          return
-        }
-        var results
-        try {
-          results = JSON.parse(data).passive_dns
-        } catch(err) {
-          // Non-JSON body (HTML block/challenge page) despite a 200 — log a short preview, not the raw parse error.
-          console.log("AlienVault OTX returned non-JSON for " + query + ": " + data.slice(0, 80).replace(/\s+/g, ' '))
-          return
-        }
-        if(!Array.isArray(results)){ return }
-        lower_query = query.toLowerCase()
-        for(i=0;i<results.length;i++){
-          if(!results[i].hostname){ continue }
-          hostname = results[i].hostname.trim().toLowerCase()
-          if(hostname != lower_query && !hostname.endsWith('.' + lower_query)){ continue }
-          io.emit('add_node', {id: hostname, parent: query, node_type: "subdomain"})
-          if(results[i].address){
-            io.emit('add_node', {id: results[i].address, parent: hostname, node_type: "server"})
-          }
-        }
-      });
-
-    }).on("error", (err) => {
-       console.log("Error: " + err.message);
+  // Validate an OTX key (settings "Status" button).
+  socket.on('otx_api_check', function(key){
+    key = otxKey(key);
+    if(!key){ io.emit('server_message', 'OTX: no key entered'); return; }
+    fetchText('https://otx.alienvault.com/api/v1/users/me', { timeout: 20000, headers: { 'X-OTX-API-KEY': key } }, function(err, status, body){
+      if(err){ io.emit('server_message', 'OTX: ' + err.message); return; }
+      var me = null;
+      if(status == 200){ try { me = JSON.parse(body); } catch(e){} }
+      if(me && me.username){ io.emit('server_message', 'OTX API key OK (user: ' + me.username + ')'); }
+      else { io.emit('server_message', 'OTX: there is a problem with your API key (HTTP ' + status + ')'); }
     });
   });
 
@@ -879,29 +826,7 @@ io.on('connection', function(socket){
   });
 
   socket.on('crtsh_lookup', function(query){
-    https_resolver.get('https://crt.sh/?q=%25.' + query,  (resp) => {
-      let data = '';
-
-      resp.on('data', (chunk) => {
-        data += chunk;
-      });
-
-      resp.on('end', () => {
-        myRegexp = new RegExp(`<TD>([^>\ =]+\.${query})`, 'g')
-        do {
-          match = myRegexp.exec(data);
-          if (match) {
-            subdomain_name = match[1].toLowerCase().trim()
-            if(!subdomain_name){ continue }
-            node_type = subdomain_name.split('.').length > 2 ? "subdomain" : "network"
-            io.emit('add_node', {id: subdomain_name, parent: query, node_type: node_type})
-          }
-        } while (match);
-      });
-
-    }).on("error", (err) => {
-       console.log("Error: " + err.message);
-    });
+    subdomainLookup(query, [{ name: 'crt.sh', fn: crtshSource }], io);
   });
 
   socket.on('bruteforce_subdomains', function(query){
@@ -1847,6 +1772,174 @@ async function httpProbe(query_object, io){
 
 // Simple GET that returns the (size-capped) response body. cb(err, status, body, headers).
 // Does not follow redirects on purpose -- we want to inspect the direct response.
+// ---------------------------------------------------------------------------
+// Passive subdomain sources. Each source is fn(domain, cb(err, hosts, note)) where
+// hosts is [{host, ip?}]. CT/passive-DNS responses can be several MB, so these use
+// fetchText (bigger cap and timeout) rather than httpGetBody.
+// ---------------------------------------------------------------------------
+var BROWSER_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36';
+
+function fetchText(urlStr, opts, cb){
+  var maxBytes = opts.maxBytes || 25 * 1024 * 1024;
+  var finished = false;
+  function done(e, s, b){ if(finished){ return; } finished = true; cb(e, s, b); }
+  try {
+    var req = https_resolver.get(urlStr, { headers: Object.assign({ 'User-Agent': BROWSER_UA }, opts.headers || {}) }, function(resp){
+      var chunks = [], size = 0;
+      resp.on('data', function(c){ size += c.length; if(size <= maxBytes){ chunks.push(c); } });
+      resp.on('end', function(){ done(null, resp.statusCode, Buffer.concat(chunks).toString('utf8')); });
+      resp.on('error', function(e){ done(e); });
+    });
+    req.on('error', function(e){ done(e); });
+    req.setTimeout(opts.timeout || 60000, function(){ req.destroy(new Error('timeout')); });
+  } catch(e){ done(e); }
+}
+
+function hackertargetSource(domain, cb){
+  fetchText('https://api.hackertarget.com/hostsearch/?q=' + encodeURIComponent(domain), { timeout: 30000 }, function(err, status, body){
+    if(err){ return cb(err.message); }
+    if(status != 200){ return cb('HTTP ' + status); }
+    if(/API count exceeded/i.test(body)){ return cb('daily quota exceeded'); }
+    var hosts = body.split('\n').map(function(line){
+      var parts = line.split(',');
+      return { host: parts[0], ip: (parts[1] || '').trim() };
+    });
+    // Free tier returns at most 50 rows; flag it so the user knows the list is clipped.
+    cb(null, hosts, hosts.filter(function(h){ return h.host.trim(); }).length >= 50 ? 'free tier caps at 50' : null);
+  });
+}
+
+// crt.sh is frequently overloaded (intermittent 404/502/non-JSON), so retry a couple of times.
+function crtshSource(domain, cb){ crtshAttempt(domain, cb, 1); }
+
+function crtshAttempt(domain, cb, attempt){
+  function retryOr(msg){
+    if(attempt < 3){ return setTimeout(function(){ crtshAttempt(domain, cb, attempt + 1); }, 5000 * attempt); }
+    cb(msg + ' after ' + attempt + ' tries (crt.sh is overloaded; try again later)');
+  }
+  fetchText('https://crt.sh/?q=' + encodeURIComponent('%.' + domain) + '&output=json', { timeout: 120000 }, function(err, status, body){
+    if(err){ return retryOr(err.message); }
+    if(status != 200){ return retryOr('HTTP ' + status); }
+    var certs;
+    try { certs = JSON.parse(body); } catch(e){ return retryOr('non-JSON response'); }
+    var hosts = [];
+    (certs || []).forEach(function(c){
+      String(c.name_value || '').split('\n').forEach(function(n){ hosts.push({ host: n }); });
+      if(c.common_name){ hosts.push({ host: c.common_name }); }
+    });
+    cb(null, hosts);
+  });
+}
+
+// CertSpotter's unauthenticated API pages 100 issuances at a time; walk a few pages.
+function certspotterSource(domain, cb){
+  var hosts = [], pages = 0, MAX_PAGES = 10;
+  function next(after){
+    var url = 'https://api.certspotter.com/v1/issuances?domain=' + encodeURIComponent(domain) +
+              '&include_subdomains=true&expand=dns_names' + (after ? '&after=' + encodeURIComponent(after) : '');
+    fetchText(url, { timeout: 30000 }, function(err, status, body){
+      var rows;
+      if(!err && status == 200){ try { rows = JSON.parse(body); } catch(e){} }
+      if(!Array.isArray(rows)){
+        // Keep whatever earlier pages produced (usually a 429 rate limit mid-walk).
+        if(hosts.length){ return cb(null, hosts, 'stopped after ' + pages + ' page(s): ' + (err ? err.message : 'HTTP ' + status)); }
+        return cb(err ? err.message : 'HTTP ' + status);
+      }
+      pages++;
+      rows.forEach(function(r){ (r.dns_names || []).forEach(function(n){ hosts.push({ host: n }); }); });
+      if(rows.length === 0 || pages >= MAX_PAGES){ return cb(null, hosts, rows.length && pages >= MAX_PAGES ? 'page limit reached' : null); }
+      next(rows[rows.length - 1].id);
+    });
+  }
+  next(null);
+}
+
+function rapiddnsSource(domain, cb){
+  fetchText('https://rapiddns.io/subdomain/' + encodeURIComponent(domain) + '?full=1', { timeout: 45000 }, function(err, status, body){
+    if(err){ return cb(err.message); }
+    if(status != 200){ return cb('HTTP ' + status); }
+    var hosts = [], m;
+    var rowRe = /<td>([^<\s]+)<\/td>\s*<td>(?:<a[^>]*>)?\s*([^<\s]+)\s*(?:<\/a>)?\s*<\/td>\s*<td>([A-Z]+)<\/td>/g;
+    while((m = rowRe.exec(body))){
+      hosts.push({ host: m[1], ip: m[3] === 'A' ? m[2] : null });
+    }
+    cb(null, hosts);
+  });
+}
+
+// OTX passive DNS now rejects anonymous requests. The key comes from the settings
+// panel, falling back to the OTX_API_KEY environment variable.
+function otxKey(fromUi){
+  var k = String(fromUi || '').trim();
+  return k || process.env.OTX_API_KEY || '';
+}
+
+function otxSource(domain, cb, opts){
+  var key = otxKey(opts && opts.otx_api_key);
+  if(!key){ return cb('skipped: add an OTX key in settings to enable'); }
+  fetchText('https://otx.alienvault.com/api/v1/indicators/domain/' + encodeURIComponent(domain) + '/passive_dns',
+    { timeout: 60000, headers: { 'X-OTX-API-KEY': key } }, function(err, status, body){
+    if(err){ return cb(err.message); }
+    if(status != 200){ return cb('HTTP ' + status); }
+    var rows;
+    try { rows = JSON.parse(body).passive_dns; } catch(e){ return cb('non-JSON response'); }
+    cb(null, (rows || []).map(function(r){ return { host: r.hostname, ip: r.address }; }));
+  });
+}
+
+var SUBDOMAIN_SOURCES = [
+  { name: 'HackerTarget', fn: hackertargetSource },
+  { name: 'crt.sh', fn: crtshSource },
+  { name: 'CertSpotter', fn: certspotterSource },
+  { name: 'RapidDNS', fn: rapiddnsSource },
+  { name: 'OTX', fn: otxSource }
+];
+
+// query is a domain string or { node_id, otx_api_key } from the UI.
+function subdomainLookup(query, sources, io){
+  var opts = (query && typeof query === 'object') ? query : {};
+  if(query && typeof query === 'object'){ query = query.node_id; }
+  var domain = String(query || '').trim().toLowerCase().replace(/\.$/, '');
+  if(!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(domain)){
+    io.emit('server_message', 'Subdomain lookup: "' + query + '" is not a domain');
+    return;
+  }
+  var seen = {}, seenIp = {}, total = 0, pending = sources.length, summary = [];
+  io.emit('server_message', 'Subdomain lookup for ' + domain + ': querying ' + sources.map(function(s){ return s.name; }).join(', ') + '…');
+
+  sources.forEach(function(src){
+    src.fn(domain, function(err, hosts, note){
+      var added = 0, found = 0;
+      if(err){
+        summary.push(src.name + ': ' + err);
+        console.log('Subdomain source ' + src.name + ' failed for ' + domain + ': ' + err);
+      } else {
+        var mine = {};
+        (hosts || []).forEach(function(h){
+          var host = String(h.host || '').trim().toLowerCase().replace(/^\*\./, '').replace(/\.$/, '');
+          if(!/^[a-z0-9_.-]+$/.test(host)){ return; }
+          if(host !== domain && host.slice(-(domain.length + 1)) !== '.' + domain){ return; }
+          if(!mine[host]){ mine[host] = true; found++; }
+          if(!seen[host]){
+            seen[host] = true; added++; total++;
+            // Keep the original parenting: the queried node, using its id as given.
+            io.emit('add_node', { id: host, parent: query, node_type: host.split('.').length == 2 ? 'network' : 'subdomain' });
+          }
+          var ip = String(h.ip || '').trim();
+          if(/^(\d{1,3}\.){3}\d{1,3}$/.test(ip) && !seenIp[host + '|' + ip]){
+            seenIp[host + '|' + ip] = true;
+            io.emit('add_node', { id: ip, parent: host, node_type: 'server' });
+          }
+        });
+        summary.push(src.name + ' ' + found + (note ? ' (' + note + ')' : ''));
+      }
+      if(--pending === 0){
+        io.emit('server_message', 'Subdomain lookup for ' + domain + ': ' + total + ' unique hosts — ' + summary.join(', '));
+      }
+    }, opts);
+  });
+}
+
 function httpGetBody(urlStr, cb){
   var mod = urlStr.indexOf('https:') === 0 ? https_resolver : http_resolver;
   var finished = false;
