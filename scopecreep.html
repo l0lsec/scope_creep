@@ -837,6 +837,10 @@
               if (e.keyCode==59){
                 $("#reverse_ip").click()
               }
+              //Subnet -> Hosts & Domains (PTR + TLS cert names) with ':' key
+              if (e.keyCode==58){
+                $("#subnet_enum").click()
+              }
               //Location search with 'L' key
               if (e.keyCode==76){
                 $("#location_search").click()
@@ -1361,6 +1365,27 @@
             })
             if(!picked){ alert("Reverse IP: select one or more host (IP) nodes") }
             $("#reverse_ip").trigger("blur")
+          })
+
+          // Subnet -> Hosts & Domains: for each selected CIDR node, reverse-DNS every
+          // IP and read the hostnames off the TLS certificate on the given ports.
+          // Connects to the target range, so it's blocked in safety mode.
+          $("#subnet_enum").click(function(){
+            $("#subnet_enum").trigger("blur")
+            var cidrs = []
+            $(".selected").each(function(){
+              if(mygraph.getNode(this.id).data == 'cidr'){ cidrs.push(this.id) }
+            })
+            if(!cidrs.length){ alert("Subnet → Hosts & Domains: select one or more CIDR range nodes"); return }
+            if($("#safety_mode").is(":checked")){
+              alert("Subnet → Hosts & Domains connects to every IP in the range, so it's not allowed in safety mode")
+              return
+            }
+            var ports = prompt("TLS ports to read certificates from (comma-separated, ranges ok; blank = reverse DNS only)", "443,8443,4443,9443")
+            if(ports === null){ return }
+            cidrs.forEach(function(cidr){
+              socket.emit('subnet_enum', {node_id: cidr, ports: ports})
+            })
           })
 
           // ARIN org lookup: search ARIN by the selected node's name and pull its
@@ -2998,6 +3023,7 @@
     <tr class="control benign" id="dox_ns"><td>DoxNS Lookup</td><td>(x)</td></tr>
     <tr class="control benign" id="reverse_dox_ns"><td>Reverse DoxNS Lookup</td><td>(X)</td></tr>
     <tr class="control ratelimit" id="ip_query"><td>IP DNS Query/Ping Sweep CIDR</td><td>(i)(I)</td></tr>
+    <tr class="control warning" id="subnet_enum"><td>Subnet &rarr; Hosts &amp; Domains (PTR + TLS certs, CIDR node)</td><td>(:)</td></tr>
     <tr class="control ratelimit" id="subdomain_lookup"><td>Subdomain Lookup (limit 100 queries/day)</td><td>(s)</td></tr>
     <tr class="control ratelimit" id="crtsh_lookup"><td>CRT.SH Subdomain Lookup (unknown limit)</td><td>(S)</td></tr>
     <tr class="control ratelimit" id="query_shodan"><td>Query Shodan (rate limit 1 per second)</td><td>(q)</td></tr>

@@ -8,6 +8,7 @@ https_resolver = require('https')
 process.env["NODE_TLS_REJECT_UNAUTHORIZED"] = 0;
 var io = require('socket.io')(http);
 var dns = require('dns');
+var tls = require('tls');
 var axfr = require('dns-axfr');
 //CIDR parser
 netmask = require('netmask').Netmask
@@ -1560,6 +1561,66 @@ io.on('connection', function(socket){
     if(ip){ arinIpLookup(ip, io); }
   });
 
+  // Subnet -> Hosts & Domains: for every IP in a CIDR node, collect reverse-DNS
+  // (PTR) names and the hostnames on the TLS certificate served on each given
+  // port. IPs that yield anything become host nodes under the CIDR, with their
+  // hostnames attached. Concurrency-limited so large ranges don't swamp the
+  // resolver or the local socket table.
+  socket.on('subnet_enum', function(query_object){
+    var cidr = query_object && query_object.node_id;
+    var block;
+    try { block = new netmask(cidr); } catch(e){
+      io.emit('server_message', 'Subnet enum: "' + cidr + '" is not a valid CIDR range'); return;
+    }
+    if(block.bitmask < SUBNET_ENUM_MIN_BITMASK){
+      io.emit('server_message', 'Subnet enum: ' + cidr + ' is too large (' + block.size +
+        ' IPs). Split it into /' + SUBNET_ENUM_MIN_BITMASK + ' or smaller ranges first.'); return;
+    }
+    var ports = parsePortList(query_object.ports);
+    if(ports === null){
+      io.emit('server_message', 'Subnet enum: invalid port list "' + query_object.ports + '"'); return;
+    }
+    var ips = [];
+    block.forEach(function(ip){ ips.push(ip); });
+    if(!ips.length){ io.emit('server_message', 'Subnet enum: ' + cidr + ' has no usable IPs'); return; }
+    io.emit('server_message', 'Subnet enum started on ' + cidr + ': ' + ips.length + ' IP(s), PTR + TLS certs on port(s) ' +
+      (ports.length ? ports.join(',') : 'none') + '. Results stream in; a summary follows when done.');
+
+    var idx = 0, active = 0, finished = 0, hostCount = 0, names = {};
+    function worker(){
+      if(idx >= ips.length){
+        if(active === 0 && finished === ips.length){
+          finished = -1;   // report once
+          io.emit('server_message', 'Subnet enum complete on ' + cidr + ': ' + hostCount + ' host(s) with names, ' +
+            Object.keys(names).length + ' unique hostname(s)');
+        }
+        return;
+      }
+      var ip = ips[idx++];
+      active++;
+      enumerateIp(ip, ports, function(found){
+        var hostnames = Object.keys(found);
+        if(hostnames.length){
+          hostCount++;
+          var ptrs = hostnames.filter(function(h){ return found[h].indexOf('PTR') !== -1; });
+          var tlsPorts = {};
+          hostnames.forEach(function(h){ found[h].forEach(function(src){ if(src !== 'PTR'){ tlsPorts[src.replace('TLS:', '')] = 1; } }); });
+          io.emit('add_node', { id: ip, parent: cidr, node_type: 'server',
+            meta: { ptr: ptrs.join(', '), tls_ports: Object.keys(tlsPorts).join(','), source: 'Subnet enum' } });
+          hostnames.forEach(function(h){
+            names[h] = 1;
+            io.emit('add_node', { id: h, parent: ip, node_type: h.split('.').length > 2 ? 'subdomain' : 'network',
+              meta: { found_via: found[h].join(', '), ip: ip } });
+          });
+        }
+        active--;
+        finished++;
+        worker();
+      });
+    }
+    for(var w = 0; w < Math.min(SUBNET_ENUM_CONCURRENCY, ips.length); w++){ worker(); }
+  });
+
 });
 
 http.listen(3000, function(){
@@ -1712,7 +1773,9 @@ async function probeOne(browser, target, io){
     }
     if(!resp){ return; }                       // dead / unreachable host, skip quietly
     var status = resp.status();
-    var finalUrl = page.url();
+    // After a failed https attempt page.url() can stay on chrome-error://chromewebdata/
+    // even though the http retry succeeded; the response URL is the real final hop.
+    var finalUrl = resp.url() || page.url();
     var title = '';
     try { title = await page.title(); } catch(e){}
     var headers = resp.headers() || {};
@@ -1721,8 +1784,10 @@ async function probeOne(browser, target, io){
     var tech = await sniffTech(page);
     var shot = '';
     try {
-      var buf = await page.screenshot({ type: 'jpeg', quality: 45 });
-      shot = 'data:image/jpeg;base64,' + buf.toString('base64');
+      // Puppeteer >=22 returns a Uint8Array, whose toString() ignores 'base64'
+      // and yields "255,216,..." -- ask Puppeteer for base64 directly instead.
+      var b64 = await page.screenshot({ type: 'jpeg', quality: 45, encoding: 'base64' });
+      shot = 'data:image/jpeg;base64,' + b64;
     } catch(e){}
     var meta = { url: finalUrl, status: String(status) };
     if(headers['server']){ meta.server = String(headers['server']).slice(0, 120); }
@@ -1737,7 +1802,10 @@ async function probeOne(browser, target, io){
   } catch(e){
     console.log('http_probe error on ' + target + ': ' + e.message);
   } finally {
-    try { await page.close(); } catch(e){}
+    // page.close() can hang forever when the tab is sitting on a chrome-error page
+    // (e.g. NXDOMAIN), which stalled the whole batch on the first dead host. Cap it;
+    // browser.close() at the end of the batch reaps anything left open.
+    try { await Promise.race([page.close(), new Promise(function(r){ setTimeout(r, 3000); })]); } catch(e){}
   }
 }
 
@@ -2296,6 +2364,84 @@ function arinAsnLookup(nodeId, asnNum, io){
     io.emit('add_node', { id: orgNodeId, parent: nodeId, node_type: 'organization', meta: { arin_handle: orgHandle, source: 'ARIN' } });
     arinExpandOrg(orgHandle, orgNodeId, io, function(){
       io.emit('server_message', 'ARIN: AS' + asnNum + ' -> ' + (orgName || orgHandle) + ' expanded');
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Subnet -> Hosts & Domains helpers
+// ---------------------------------------------------------------------------
+var SUBNET_ENUM_MIN_BITMASK = 16;    // refuse ranges larger than a /16 (65,536 IPs)
+var SUBNET_ENUM_CONCURRENCY = 128;   // IPs in flight at once
+var SUBNET_ENUM_TLS_TIMEOUT = 2500;  // ms per TLS handshake
+
+// "443,8443,9000-9002" -> [443, 8443, 9000, 9001, 9002]. Blank -> []. Bad -> null.
+function parsePortList(str){
+  var out = [];
+  str = (str == null ? '' : String(str)).replace(/\s+/g, '');
+  if(!str){ return out; }
+  var parts = str.split(',');
+  for(var i = 0; i < parts.length; i++){
+    if(!parts[i]){ continue; }
+    var m = /^(\d+)(?:-(\d+))?$/.exec(parts[i]);
+    if(!m){ return null; }
+    var a = parseInt(m[1], 10), b = m[2] ? parseInt(m[2], 10) : a;
+    if(a < 1 || b > 65535 || a > b || (b - a) > 1000){ return null; }
+    for(var p = a; p <= b; p++){ if(out.indexOf(p) === -1){ out.push(p); } }
+  }
+  return out.length > 50 ? null : out;   // keep per-IP connection count sane
+}
+
+// Lowercase, strip a trailing dot and a leading "*.", and reject anything that
+// isn't a plausible DNS name (cert SANs can carry junk or internal labels).
+function normalizeHostname(name){
+  if(!name){ return null; }
+  var h = String(name).trim().toLowerCase().replace(/\.$/, '').replace(/^\*\./, '');
+  if(!/^[a-z0-9_]([a-z0-9_-]{0,62})(\.[a-z0-9_]([a-z0-9_-]{0,62}))+$/.test(h)){ return null; }
+  if(/^\d+\.\d+\.\d+\.\d+$/.test(h)){ return null; }
+  return h;
+}
+
+// Connect to ip:port without SNI so the server presents its default
+// certificate, and return the DNS names from its SAN list and subject CN.
+function tlsCertNames(ip, port, cb){
+  var done = false;
+  function finish(names){ if(done){ return; } done = true; try { sock.destroy(); } catch(e){} cb(names); }
+  var sock = tls.connect({ host: ip, port: port, rejectUnauthorized: false, timeout: SUBNET_ENUM_TLS_TIMEOUT }, function(){
+    var names = [];
+    try {
+      var cert = sock.getPeerCertificate() || {};
+      (cert.subjectaltname || '').split(',').forEach(function(entry){
+        entry = entry.trim();
+        if(entry.indexOf('DNS:') === 0){ names.push(entry.slice(4)); }
+      });
+      if(cert.subject && cert.subject.CN){ names.push(cert.subject.CN); }
+    } catch(e){}
+    finish(names);
+  });
+  sock.setTimeout(SUBNET_ENUM_TLS_TIMEOUT, function(){ finish([]); });
+  sock.on('error', function(){ finish([]); });
+}
+
+// PTR lookup plus a TLS cert grab on each port for one IP. Calls back with
+// { hostname: [sources...] } where a source is 'PTR' or 'TLS:<port>'.
+function enumerateIp(ip, ports, cb){
+  var found = {}, pending = 1 + ports.length;
+  function add(name, source){
+    var h = normalizeHostname(name);
+    if(!h){ return; }
+    found[h] = found[h] || [];
+    if(found[h].indexOf(source) === -1){ found[h].push(source); }
+  }
+  function step(){ if(--pending === 0){ cb(found); } }
+  dns.reverse(ip, function(err, addresses){
+    (addresses || []).forEach(function(a){ add(a, 'PTR'); });
+    step();
+  });
+  ports.forEach(function(port){
+    tlsCertNames(ip, port, function(names){
+      names.forEach(function(n){ add(n, 'TLS:' + port); });
+      step();
     });
   });
 }

@@ -28,7 +28,7 @@ Most modules follow the same pattern: **select one or more nodes, then run a mod
 1. **Seed scope** — add root domains or an org with Add Node (a), or import a scope file with Open Scope File (o).
 2. **Establish IP scope** — select an organization node and run **ARIN Org → Netblocks/ASNs** to pull authoritative CIDR ranges; select a host (IP) node and run **ARIN IP → Owning Org/Netblock** for the reverse. ASN Search (A) and Whois (w) help here too.
 3. **Expand DNS** — Subdomain Lookup (s), CRT.SH (S), Wayback URLs (K), and Bruteforce Subdomains (b) to find hosts; Reverse DNS (r/R) and MX/NS/TXT (m/n/t) to resolve them.
-4. **Sweep & scan** — turn Safety Mode **off**, then IP DNS / Ping Sweep (i/I) and Port Scan (p/P) across the CIDR nodes ARIN gave you.
+4. **Sweep & scan** — turn Safety Mode **off**, then Subnet → Hosts & Domains (:), IP DNS / Ping Sweep (i/I) and Port Scan (p/P) across the CIDR nodes ARIN gave you.
 5. **Triage the attack surface** — HTTP Probe + Screenshot (J) on live hosts, then CVE Lookup on the resulting web-service nodes.
 6. **Hunt exposure** — Dork Generator (/) plus the Google/GitHub dork searches, Subdomain Takeover Check (,), Cloud Bucket Enumeration (.), and Flare Leaked Credentials (k) / Breach Events (j).
 7. **Deliver** — Generate Recon Report (📄) for a findings-first HTML report, and Export Findings + CVEs (CSV) for tracking.
@@ -195,6 +195,9 @@ DNS lookup on the selected nodes. For a CIDR range, runs an ICMP ping sweep (equ
 
 ### Mass IP DNS Query/Ping Sweep CIDR(I):
 Like (i), against all subdomain and CIDR nodes. CIDR ranges are ping-swept only when safety mode is off.
+
+### Subnet → Hosts & Domains(:):
+For each selected CIDR node, looks up the reverse DNS (PTR) name of every IP and reads the hostnames off the TLS certificate each IP serves (SANs and subject CN, fetched without SNI so the server's default certificate comes back). You're prompted for the TLS ports to check (default `443,8443,4443,9443`; leave blank for reverse DNS only). Every IP that yields a name becomes a host node under the range, with its hostnames attached as domain/subdomain nodes; each hostname's metadata records how it was found (`PTR`, `TLS:443`, …). Wildcard names (`*.example.com`) are added as their base domain. Runs 128 IPs at a time with a 2.5s handshake timeout, caps ranges at /16, and posts a summary when done. Connects to the target range, so it requires safety mode off.
 
 ### Subdomain Lookup (limit 100 queries/day)(s):
 Passive subdomain search that queries hackertarget.com, crt.sh, CertSpotter, RapidDNS and (optionally) AlienVault OTX in parallel, dedupes the results, and posts a per-source count when done. HackerTarget's free tier is limited to 100 queries/day and returns at most 50 hosts, so the other sources fill in the rest. AlienVault OTX no longer allows anonymous passive-DNS queries: paste a free OTX key into the **OTX key** field in settings (or start the server with `OTX_API_KEY=<your key>`) to include it.
