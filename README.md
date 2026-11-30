@@ -47,6 +47,22 @@ Scope Creep auto-saves your working graph and lets you switch between past sessi
 
 This is separate from **Export Graph (E)** / **Open Graph (O)**, which save or load a named graph file.
 
+Undo / Redo
+=====
+
+Every graph change can be stepped back and forward with the **↶ Undo** / **↷ Redo** toolbar buttons (also in the help menu) or the keyboard:
+
+- **Undo:** `Ctrl+Z` (Windows/Linux) or `⌘+Z` (Mac)
+- **Redo:** `Ctrl+Shift+Z` / `⌘+Shift+Z`, or `Ctrl+Y`
+
+What it covers: adding and deleting nodes (including Delete Unselected), connecting nodes, imports, and everything a module run brings in — new nodes, links, labels, and metadata. Changes that land close together (within ~0.6s, e.g. a burst of subdomain results) are grouped into one undo step. Up to 100 steps are kept.
+
+- An undone/redone graph is auto-saved immediately, so it survives a refresh.
+- Making a new change after undoing clears the redo steps, like any editor.
+- History is kept in memory for the current session: it resets when you reload the page or switch sessions. Your graph itself is still restored on reload — only the step-by-step history starts fresh.
+- While you're typing in a text field, `Ctrl/⌘+Z` undoes the text, not the graph.
+- The older **Bring Back Deleted First Connections (u)** still works for restoring neighbors of a selected node; Undo is the general-purpose way back.
+
 Usage/Modules
 =====
 

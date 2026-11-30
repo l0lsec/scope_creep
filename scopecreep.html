@@ -131,6 +131,7 @@
         padding: 4px 9px; font-size: 12px; cursor: pointer; transition: background .12s ease;
       }
       button:hover { background: var(--btn-bg-hover); }
+      button:disabled, button:disabled:hover { background: var(--btn-bg); opacity: .4; cursor: default; }
 
       /* ---------- Menu / stats tables ---------- */
       #options_table { border-collapse: collapse; width: 100%; margin-top: 8px; }
@@ -2009,6 +2010,7 @@
           // Debounced trigger — safe to call on every tiny graph change.
           function schedule_save(){
             if(restoring || !active_session_id){ return }
+            schedule_history();
             clearTimeout(save_timer);
             save_timer = setTimeout(save_current_session, 800);
           }
@@ -2085,7 +2087,111 @@
           function set_active_session(id){
             active_session_id = id;
             try { localStorage.setItem(SS_ACTIVE_KEY, id) } catch(e){}
+            history_reset();   // undo history never crosses session boundaries
           }
+
+          // ================================================================
+          //  Undo / Redo
+          //  ----------------------------------------------------------------
+          //  Snapshot-based: every change that reaches schedule_save (node
+          //  adds/deletes, links, connections, metadata from module results)
+          //  is coalesced over a short window into one history step. Each
+          //  step stores the whole graph as a JSON string, so undo restores
+          //  nodes, links, labels, metadata, and the deleted-neighbor memory
+          //  used by Regenerate Neighbors (u). The restored graph is then
+          //  auto-saved like any other change, so an undo survives a refresh.
+          // ================================================================
+          var HISTORY_LIMIT   = 100;    // steps kept in each direction
+          var HISTORY_WINDOW  = 600;    // ms of quiet that closes a step
+          var undo_stack      = [];     // older states (JSON strings)
+          var redo_stack      = [];     // states undone, newest last
+          var history_current = null;   // JSON of the state the user is looking at
+          var history_timer   = null;
+
+          function history_snapshot(){
+            var snap = ss_serialize();
+            snap.connections = all_connections;
+            return JSON.stringify(snap);
+          }
+
+          function history_reset(){
+            clearTimeout(history_timer);
+            history_timer = null;
+            undo_stack = [];
+            redo_stack = [];
+            history_current = (typeof mygraph !== 'undefined' && mygraph) ? history_snapshot() : null;
+            update_history_buttons();
+          }
+
+          function schedule_history(){
+            clearTimeout(history_timer);
+            history_timer = setTimeout(history_commit, HISTORY_WINDOW);
+            update_history_buttons();
+          }
+
+          // Close the pending step: if the graph differs from the last
+          // recorded state, that state becomes an undo point.
+          function history_commit(){
+            clearTimeout(history_timer);
+            history_timer = null;
+            if(restoring){ return }
+            var now = history_snapshot();
+            if(history_current === null){ history_current = now; update_history_buttons(); return }
+            if(now === history_current){ return }
+            undo_stack.push(history_current);
+            if(undo_stack.length > HISTORY_LIMIT){ undo_stack.shift() }
+            redo_stack = [];   // a new edit forks history; the old redo path is gone
+            history_current = now;
+            update_history_buttons();
+          }
+
+          function history_apply(json){
+            var snap = JSON.parse(json);
+            ss_restore_graph(snap);
+            if(snap.connections){ all_connections = snap.connections }
+            // re-read the rebuilt graph so a no-op change later doesn't look
+            // like a diff just because serialization order shifted
+            history_current = history_snapshot();
+            // persist the restored state right away (bypasses the debounce
+            // and the history hook, since restoring flagged nothing pending)
+            clearTimeout(save_timer);
+            save_current_session();
+            update_history_buttons();
+          }
+
+          function undo(){
+            if(history_timer){ history_commit() }   // capture an edit still in its window
+            if(!undo_stack.length){ return }
+            redo_stack.push(history_current);
+            history_apply(undo_stack.pop());
+          }
+
+          function redo(){
+            if(history_timer){ history_commit() }
+            if(!redo_stack.length){ return }
+            undo_stack.push(history_current);
+            history_apply(redo_stack.pop());
+          }
+
+          function update_history_buttons(){
+            $('#undo_button').prop('disabled', !undo_stack.length && !history_timer)
+              .attr('title', 'Undo last graph change (Ctrl/⌘+Z) — ' + undo_stack.length + ' step' + (undo_stack.length === 1 ? '' : 's') + ' available');
+            $('#redo_button').prop('disabled', !redo_stack.length)
+              .attr('title', 'Redo (Ctrl/⌘+Shift+Z or Ctrl+Y) — ' + redo_stack.length + ' step' + (redo_stack.length === 1 ? '' : 's') + ' available');
+          }
+
+          $('#undo_button, #undo_row').on('click', function(){ undo(); $(this).trigger('blur') });
+          $('#redo_button, #redo_row').on('click', function(){ redo(); $(this).trigger('blur') });
+
+          // Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z, Ctrl+Y. Text fields keep their own
+          // native undo, so only fire when focus isn't in an input.
+          $(document).on('keydown', function(e){
+            if(!(e.ctrlKey || e.metaKey) || e.altKey){ return }
+            if($(e.target).is('input, select, textarea, [contenteditable]')){ return }
+            var k = (e.key || '').toLowerCase();
+            if(k === 'z' && !e.shiftKey){ e.preventDefault(); undo() }
+            else if((k === 'z' && e.shiftKey) || (k === 'y' && !e.shiftKey)){ e.preventDefault(); redo() }
+          });
 
           // Start a brand-new, empty session (saving the current one first).
           function new_session(){
@@ -2246,6 +2352,7 @@
             if(full){
               ss_restore_graph(full);
               active_session_id = last;
+              history_reset();
             } else {
               // no recoverable session — pick the newest local one or start fresh
               var idx = ss_load_index().sort(function(a, b){ return b.updatedAt - a.updatedAt });
@@ -2823,6 +2930,8 @@
   <span class="slider round"></span>
 </label><span id="safety_label">"Safety" Mode ON</span>
 <button id="list_view_button" title="Switch to list view (z)" style="margin-left:10px;">☰ List View</button>
+<button id="undo_button" title="Undo last graph change (Ctrl/⌘+Z)" style="margin-left:6px;" disabled>↶ Undo</button>
+<button id="redo_button" title="Redo (Ctrl/⌘+Shift+Z or Ctrl+Y)" style="margin-left:2px;" disabled>↷ Redo</button>
 <button id="sessions_button" title="Saved sessions — recover or switch your recon work" style="margin-left:6px;">⧉ Sessions</button>
 <button id="report_button" title="Generate a recon report: findings, attack surface, exposure, and assets" style="margin-left:6px;">📄 Report</button>
 <button id="labels_toggle" title="Cycle node labels: off / all / selected only" style="margin-left:6px;">🏷️ Labels Off</button>
@@ -2854,6 +2963,8 @@
   <table id="options_table">
     <tr class="control benign" id="hide_settings"><td>Hide Settings</td><td>(h)(H)</td></tr>
     <tr ><td><b>Graph Operations:</b></td><td></td></tr>
+    <tr class="control benign" id="undo_row"><td>Undo Graph Change</td><td>(Ctrl/⌘+Z)</td></tr>
+    <tr class="control benign" id="redo_row"><td>Redo Graph Change</td><td>(Ctrl/⌘+Shift+Z)</td></tr>
     <tr class="control benign" id="toggle_sessions"><td>Sessions (auto-saved, recoverable)</td><td>(⧉)</td></tr>
     <tr class="control benign" id="toggle_list_view"><td>Toggle List View</td><td>(z)</td></tr>
     <tr class="control benign" id="connect_nodes"><td>Connect Nodes</td><td>(c)</td></tr>
